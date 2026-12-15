@@ -1,0 +1,234 @@
+import minimalmodbus
+import serial
+import time
+import csv
+import os
+from datetime import datetime
+
+
+#  ESTACION DE MONITOREO URBO-AMBIENTAL - 9 SENSORES RS485
+#  Universidad del Valle, Seccional Cartago
+
+
+CARPETA_DATOS = "/home/angeltx/Desktop/ESTACION_METEOROLOGICA/datos"
+os.makedirs(CARPETA_DATOS, exist_ok=True)
+
+# Umbral de arranque del anemometro, en m/s. Por debajo de este valor la
+# veleta no tiene un flujo definido al cual orientarse, de modo que la
+# direccion se registra pero se marca como no valida.
+# Valor declarado por el fabricante como cota superior del umbral de arranque.
+UMBRAL_VIENTO = 0.5
+
+ENCABEZADOS = [
+    "Fecha_Hora",
+    "Dir_Viento_Grados", "Dir_Viento_Card", "Dir_Valida",
+    "Vel_Viento_ms",
+    "Ruido_dB",
+    "Temp_C", "Humedad_pct", "Presion_hPa",
+    "PM1_0", "PM2_5", "PM10",
+    "UV_Wm2",
+    "Lluvia_mm",
+    "Rad_Solar_Wm2",
+    "Luminosidad_Lux",
+]
+
+
+ERRORES_MODBUS = (IOError, ValueError, TypeError, minimalmodbus.ModbusException)
+
+
+def obtener_punto_cardinal(grados):
+    if grados >= 337.5 or grados < 22.5: return "Norte (N)"
+    elif grados >= 22.5 and grados < 67.5: return "Noreste (NE)"
+    elif grados >= 67.5 and grados < 112.5: return "Este (E)"
+    elif grados >= 112.5 and grados < 157.5: return "Sureste (SE)"
+    elif grados >= 157.5 and grados < 202.5: return "Sur (S)"
+    elif grados >= 202.5 and grados < 247.5: return "Suroeste (SO)"
+    elif grados >= 247.5 and grados < 292.5: return "Oeste (O)"
+    elif grados >= 292.5 and grados < 337.5: return "Noroeste (NO)"
+    else: return "NaN"
+
+
+def guardar_fila(fila, momento):
+    """Escribe la fila en el archivo del dia. Crea uno nuevo cada medianoche
+    y fuerza la escritura a disco para no perder datos ante un corte."""
+    ruta = os.path.join(CARPETA_DATOS, f"datos_{momento:%Y-%m-%d}.csv")
+    archivo_nuevo = not os.path.isfile(ruta)
+    with open(ruta, mode="a", newline="") as archivo:
+        escritor = csv.writer(archivo)
+        if archivo_nuevo:
+            escritor.writerow(ENCABEZADOS)
+        escritor.writerow(fila)
+        archivo.flush()
+        os.fsync(archivo.fileno())
+    return ruta
+
+
+print("Iniciando ESTACION METEOROLOGICA (9 Nodos Activos)...")
+
+try:
+    estacion = minimalmodbus.Instrument('/dev/ttyS0', 1)
+
+    estacion.serial.baudrate = 9600
+    estacion.serial.bytesize = 8
+    estacion.serial.parity   = serial.PARITY_NONE
+    estacion.serial.stopbits = 1
+    estacion.serial.timeout  = 1
+    estacion.mode = minimalmodbus.MODE_RTU
+
+    estacion.serial.reset_input_buffer()
+    estacion.serial.reset_output_buffer()
+
+    print(f"Puerto configurado. Guardando datos en: {CARPETA_DATOS}\n")
+    print("=" * 75)
+
+    while True:
+        ahora = datetime.now()
+        marca_tiempo = ahora.strftime("%Y-%m-%d %H:%M:%S")
+
+        # Variables por defecto (NaN)
+        dir_grados, dir_card = "NaN", "NaN"
+        dir_valida = "NaN"
+        velocidad = "NaN"
+        ruido = "NaN"
+        temp, hum, pres = "NaN", "NaN", "NaN"
+        pm1_0, pm2_5, pm10 = "NaN", "NaN", "NaN"
+        uv = "NaN"
+        lluvia = "NaN"
+        rad_solar = "NaN"
+        luminosidad = "NaN"
+
+        # --- 1. DIRECCION (ID 1) ---
+        try:
+            estacion.address = 1
+            dir_grados = estacion.read_register(0, 0, 3)
+            dir_card = obtener_punto_cardinal(dir_grados)
+            print(f"[OK] [ID 1] Viento Dir : {dir_grados} -> {dir_card}")
+        except ERRORES_MODBUS as e:
+            print(f"[--] [ID 1] Error Veleta: {e}")
+            estacion.serial.reset_input_buffer()
+        time.sleep(0.3)
+
+        # --- 2. VELOCIDAD (ID 2) ---
+        try:
+            estacion.address = 2
+            velocidad = estacion.read_register(0, 1, 3)
+            print(f"[OK] [ID 2] Viento Vel : {velocidad} m/s")
+        except ERRORES_MODBUS as e:
+            print(f"[--] [ID 2] Error Anemometro: {e}")
+            estacion.serial.reset_input_buffer()
+        time.sleep(0.3)
+
+        # validez de la direccion del viento ---
+        # Se conserva SIEMPRE la lectura cruda de la veleta; esta columna
+        # solo indica si el dato es interpretable segun el criterio adoptado.
+        if isinstance(dir_grados, (int, float)) and isinstance(velocidad, (int, float)):
+            dir_valida = 1 if velocidad >= UMBRAL_VIENTO else 0
+            if dir_valida == 0:
+                print(f"     -> Dir. no valida: viento {velocidad} m/s < {UMBRAL_VIENTO} m/s")
+
+        # --- 3. RUIDO (ID 3) ---
+        try:
+            estacion.address = 3
+            ruido = estacion.read_register(0, 1, 3)
+            print(f"[OK] [ID 3] Ruido      : {ruido} dB")
+        except ERRORES_MODBUS as e:
+            print(f"[--] [ID 3] Error Ruido: {e}")
+            estacion.serial.reset_input_buffer()
+        time.sleep(0.3)
+
+        # --- 4. CLIMA (ID 4) ---
+        try:
+            estacion.address = 4
+            temp = estacion.read_register(0, 1, 3, signed=True)
+            time.sleep(0.1)
+            hum = estacion.read_register(1, 1, 3)
+            time.sleep(0.1)
+            pres = estacion.read_register(2, 1, 3)
+            print(f"[OK] [ID 4] Clima      : {temp} C | {hum}% | {pres} hPa")
+        except ERRORES_MODBUS as e:
+            print(f"[--] [ID 4] Error Clima: {e}")
+            estacion.serial.reset_input_buffer()
+        time.sleep(0.3)
+
+        # --- 5. POLVO (ID 5) ---
+        try:
+            estacion.address = 5
+            pm1_0 = estacion.read_register(0, 0, 3)
+            time.sleep(0.1)
+            pm2_5 = estacion.read_register(1, 0, 3)
+            time.sleep(0.1)
+            pm10 = estacion.read_register(2, 0, 3)
+            print(f"[OK] [ID 5] Polvo (PM) : {pm1_0} | {pm2_5} | {pm10} ug/m3")
+        except ERRORES_MODBUS as e:
+            print(f"[--] [ID 5] Error Polvo: {e}")
+            estacion.serial.reset_input_buffer()
+        time.sleep(0.3)
+
+        # --- 6. UV (ID 6) ---
+        try:
+            estacion.address = 6
+            uv = estacion.read_register(0, 1, 4)
+            print(f"[OK] [ID 6] Indice UV  : {uv} W/m2")
+        except ERRORES_MODBUS as e:
+            print(f"[--] [ID 6] Error UV: {e}")
+            estacion.serial.reset_input_buffer()
+        time.sleep(0.3)
+
+        # --- 7. PLUVIOMETRO (ID 7) ---
+        try:
+            estacion.address = 7
+            lluvia = estacion.read_register(0, 1, 3)
+            print(f"[OK] [ID 7] Lluvia     : {lluvia} mm (acumulado)")
+        except ERRORES_MODBUS as e:
+            print(f"[--] [ID 7] Error Lluvia: {e}")
+            estacion.serial.reset_input_buffer()
+        time.sleep(0.3)
+
+        # --- 8. RADIACION SOLAR (ID 8) ---
+        try:
+            estacion.address = 8
+            rad_solar = estacion.read_register(0, 0, 3)
+            print(f"[OK] [ID 8] Rad. Solar : {rad_solar} W/m2")
+        except ERRORES_MODBUS as e:
+            print(f"[--] [ID 8] Error Rad. Solar: {e}")
+            estacion.serial.reset_input_buffer()
+        time.sleep(0.3)
+
+        # --- 9. ILUMINANCIA (ID 9) ---
+        try:
+            estacion.address = 9
+            # read_long() porque el manual indica un registro de 32 bits
+            luminosidad = estacion.read_long(0, 3, signed=False)
+            print(f"[OK] [ID 9] Luminosidad: {luminosidad} Lux")
+        except ERRORES_MODBUS as e:
+            print(f"[--] [ID 9] Error Luminosidad: {e}")
+            estacion.serial.reset_input_buffer()
+        time.sleep(0.3)
+
+        # --- GUARDADO EN EL CSV DEL DIA ---
+        fila = [
+            marca_tiempo,
+            dir_grados, dir_card, dir_valida,
+            velocidad,
+            ruido,
+            temp, hum, pres,
+            pm1_0, pm2_5, pm10,
+            uv,
+            lluvia,
+            rad_solar,
+            luminosidad,
+        ]
+        try:
+            ruta = guardar_fila(fila, ahora)
+            print(f"[++] Guardado en {os.path.basename(ruta)}")
+        except OSError as e:
+            print(f"[!!] Error al escribir en el archivo CSV: {e}")
+
+        print("=" * 75)
+        time.sleep(2.5)
+
+except KeyboardInterrupt:
+    print("\nDetenido por el usuario.")
+except Exception as e:
+    print(f"Error critico en el puerto serial: {e}")
+    raise
